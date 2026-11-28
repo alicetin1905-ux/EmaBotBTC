@@ -4,37 +4,37 @@ Een paper-trading agent voor **BTCUSDT.P** (Binance USDT-M perpetual) die handel
 EMA9/EMA21 pullback-strategie en **leert van zijn eigen trades**. Er wordt nooit echt geld
 gebruikt: alle orders zijn gesimuleerd, inclusief fees en slippage.
 
-## Strategie
+## Strategie (geoptimaliseerde standaardinstellingen)
 
 | Stap | Timeframe | Regel |
 |---|---|---|
-| 1. Trend | 15m | **UP** als EMA9 > EMA21 en close > EMA21 · **DOWN** als EMA9 < EMA21 en close < EMA21 · anders geen trade |
-| 2a. Long-entry | 5m | candle prikt omlaag door **beide** EMA's (`low <= min(EMA9, EMA21)`) en sluit weer **boven** beide |
-| 2b. Short-entry | 5m | candle prikt omhoog naar **EMA9** (`high >= EMA9`) en sluit weer **onder** beide EMA's |
-| 3. Order | 5m | market-entry op de open van de volgende candle |
-| 4. Stop-loss | | low (long) / high (short) van de signaalcandle ± 0.1 × ATR |
-| 5. Take-profit | | entry ± RR × risico. **RR wordt door het model gekozen** (1.0 – 3.0) |
+| 1. Trend | 15m | **UP** als EMA9 > EMA21 en close > EMA21 · **DOWN** omgekeerd |
+| 2. Chop-filter | 15m | EMA9 en EMA21 liggen minstens **1× ATR** uit elkaar (anders zijwaarts: niet traden) |
+| 3. Pullback | 5m | candle prikt door **beide** EMA's en sluit weer aan de trendkant van beide EMA's |
+| 4. Bevestiging | 5m | 5m EMA9/EMA21 liggen ook in trendrichting |
+| 5. Entry | 5m | **stop-order** net boven de high (long) / onder de low (short) van de signaalcandle, 3 candles geldig |
+| 6. Stop-loss | | voorbij de signaalcandle ± 0.1 × ATR, minimaal **0.25%** (krappere setups worden overgeslagen) |
+| 7. Take-profit | | **3R** (3 × het risico) · time-out na 6 uur |
 
-Alleen signalen in de richting van de 15m trend. Eén positie tegelijk, 1% risico per trade.
-Of een candle door beide EMA's moet of alleen EMA9 hoeft te raken, stel je per kant in
-(`long_touch` / `short_touch`: `"both"` of `"ema9"`).
+Eén positie tegelijk. Standaard $1.000 start en 1% risico per trade.
+Alle regels zijn instelbaar in `config.json` (zie `config.example.json`).
 
 ## Hoe leert de agent?
 
-1. **Elk signaal wordt gevolgd**, ook als de agent het niet neemt of al in een positie zit
-   (een "schaduw-trade"). Voor elke kandidaat-RR (1.0, 1.5, 2.0, 2.5, 3.0) wordt vastgelegd
-   hoeveel R het **na fees** opgeleverd zou hebben.
-2. Bij elk signaal worden **14 kenmerken** opgeslagen: sterkte en helling van de 15m trend,
-   EMA-spread op 5m, candle-body, afwijzingswiek, stop-afstand in ATR, fee-kosten in R,
-   volatiliteit, volume, uur van de dag, enz.
-3. Per RR wordt een ridge-regressie gefit (kenmerken → verwachte R). Recente trades wegen
-   zwaarder, zodat het model zich aanpast als de markt verandert.
-4. **Leerfase** (< 150 afgeronde signalen): de agent observeert alleen.
-   **Modelfase**: bij elk signaal kiest de agent de RR met de hoogste verwachte R. Ligt die
-   onder +0.10R, dan slaat hij de trade over.
+1. **Elk signaal wordt gevolgd**, ook als de agent het niet neemt (een "schaduw-trade").
+   Voor elke kandidaat-RR (1.0 t/m 3.0) wordt vastgelegd hoeveel R het **na fees** opleverde.
+2. Per signaal worden **14 kenmerken** opgeslagen: trendsterkte, helling, EMA-spread,
+   candle-vorm, stop-afstand, fee-kosten, volatiliteit, volume, uur van de dag, enz.
+3. Per RR wordt een ridge-regressie gefit (kenmerken → verwachte R). Recente trades wegen zwaarder.
+4. **Het model moet zich eerst bewijzen** (`learner_mode: "auto"`):
+   * Vanaf 150 signalen voorspelt het model bij elk signaal de verwachte R. De agent blijft dan
+     nog alle signalen traden en houdt een **track record** bij.
+   * Pas als de signalen die het model goedkeurde in de laatste 100 voorspellingen
+     aantoonbaar beter uitpakten dan alles nemen, gaat het filter aan. Vanaf dan kiest het
+     model de RR en slaat het slechte setups over.
+   * Zakt het track record weer terug, dan gaat het filter weer uit.
 
-Omdat de agent ook leert van signalen die hij niet neemt, hoeft hij in de leerfase niets
-te riskeren. Met `backtest --warm-start` leert hij eerst van historische data.
+`python main.py stats` toont het track record en of het filter aan staat.
 
 ## Installatie
 
@@ -46,60 +46,72 @@ pip install -r requirements.txt
 ## Gebruik
 
 ```bash
-# 1. strategie + leren testen op de laatste 90 dagen en de lessen meenemen naar live
-python main.py backtest --days 90 --warm-start
-
-# 2. live paper trading (laat dit draaien; verwerkt elke gesloten 5m candle)
-python main.py live
-
-# 3. resultaten bekijken (in een tweede terminal)
-python main.py stats
+python main.py backtest --days 365 --warm-start  # backtest + lessen meenemen naar live
+python main.py live                              # live paper trading (laten draaien)
+python main.py stats                             # resultaten, track record van het model
+python main.py optimize --days 697 --test-days 150 [--apply]   # varianten opnieuw doorrekenen
 ```
 
-* `python main.py live --once`: één ronde verwerken en stoppen (geschikt voor cron).
-* Stoppen en later opnieuw starten mag: de status (balans, open positie, lopende
-  schaduw-trades) staat in `data/emabot.db` en gemiste candles worden ingehaald.
-* Instellingen aanpassen: `cp config.example.json config.json` en bewerk `config.json`.
+* `live --once` verwerkt één ronde en stopt (geschikt voor cron).
+* Herstarten mag: balans, open positie en lopende orders staan in `data/emabot.db`.
+  Gemiste candles worden ingehaald.
+* Historische candles worden lokaal bewaard in `data/cache/`. Alleen de eerste keer duurt
+  het downloaden een paar minuten.
 * Tests: `python -m pytest`.
 
 ## Data
 
 Publieke API's, geen API-key nodig. `provider: "auto"` probeert eerst **Binance Futures**
-(= BTCUSDT.P op TradingView), daarna **OKX BTC-USDT-SWAP** en tot slot Binance spot.
-Binance Futures blokkeert sommige landen en datacenters; dan wordt automatisch OKX gebruikt.
-Die prijs ligt heel dicht bij de Binance-prijs, maar is niet identiek.
+(= BTCUSDT.P), daarna **OKX BTC-USDT-SWAP** en tot slot Binance spot. Binance Futures blokkeert
+sommige landen en datacenters; dan wordt automatisch OKX gebruikt. De OKX-prijs ligt zeer
+dicht bij die van Binance, maar is niet identiek.
 
-## Eerlijke resultaten (backtest 30 aug – 28 nov 2026, BTC 78k → 60k, via OKX)
+## Optimalisatie: eerlijke resultaten
 
-| | signalen / trades | gem. R per trade (na fees) |
-|---|---|---|
-| Alle signalen blind nemen (RR 2) | 1598 | **−0.64 R** |
-| Willekeurige entries (controle) | ~1300 | −0.64 R (vóór fees ≈ 0) |
-| Gekozen door het model | 44 | **+0.06 R** |
-| Paper account (29 trades) | +2.3% | max drawdown 5.7% |
+Data: 1 jan 2025 – 28 nov 2026 (OKX, 201.000 × 5m candles; BTC 94k → 60k).
+**Train** = jan 2025 – jun 2026 (hier is gekozen). **Test** = laatste 150 dagen (nooit gezien bij het kiezen).
+Gemiddelde R per signaal na fees:
 
-Wat dit betekent:
+| Variant | Train | Test | Signalen per dag |
+|---|---|---|---|
+| Oorspronkelijke regels | −0.54 R | −0.62 R | ~17 |
+| **Geoptimaliseerd (nu standaard)** | **−0.04 R** | **−0.10 R** | ~0.3 |
 
-* **Fees zijn de grootste kostenpost.** De mediane stop is ±0.22%. Dan kost alleen al de
-  fee ±0.3–0.45R per trade. Vóór fees had de setup in deze periode ±0R verwachting.
-* Het model leerde vooral: **sla trades met een krappe stop over** (`fee_r` heeft het
-  sterkste negatieve gewicht) en neem alleen trades met een sterke 15m trend.
-* **Let op:** de leer-instellingen (`min_samples`, `half_life`, `min_expected_r`) zijn op
-  dezelfde periode gekozen. Bovendien waren 28 van de 29 trades shorts in een dalende markt.
-  Dit is **geen bewijs** dat de strategie winstgevend is. Laat hem weken op paper draaien
-  voordat je er conclusies aan verbindt.
+* Van de 2.304 varianten was **geen enkele winstgevend op de trainperiode**. In een tweede
+  ronde leken 561 varianten op train positief, maar dat was toeval: op de testperiode bleven
+  er maar 130 van over.
+* Het lerende model **verbeterde de resultaten niet** in de walk-forward test over 23
+  maanden. Daarom mag het nu pas filteren als het zich bewezen heeft.
+* De geoptimaliseerde variant verliest ±12× minder per signaal dan de oorspronkelijke,
+  maar heeft **geen bewezen edge**: hij is ongeveer break-even na fees.
+
+### Risico per trade ($1.000 start, 180 trades, jan 2025 – nu)
+
+| Risico/trade | Eindbalans backtest | Max drawdown | Kans op verlies* | Kans op −50%* | Kans < $100* |
+|---|---|---|---|---|---|
+| **1%** | **$922** | 23% | 63% | 1% | 0% |
+| 2% | $804 | 43% | 69% | 26% | 0% |
+| 5% | $384 | 81% | 79% | 79% | 18% |
+
+\* Monte Carlo: 10.000 keer 177 trades getrokken uit de echte trades (bootstrap).
+
+Bij een strategie zonder bewezen edge vergroot een hoger risico alleen de schommelingen,
+niet de verwachte winst. Met 5% risico komen 11 verliezen op rij (dat gebeurde in de
+backtest) neer op −43%. Hou het risico op 1% totdat de paper-resultaten over een langere
+periode positief zijn.
 
 ## Opbouw
 
 ```
-main.py              command line (live / backtest / stats)
+main.py              command line (live / backtest / stats / optimize)
 emabot/config.py     alle instellingen
-emabot/data.py       candles ophalen (Binance Futures / OKX / Binance spot)
+emabot/data.py       candles ophalen + lokale cache (Binance Futures / OKX / Binance spot)
 emabot/indicators.py EMA, ATR
-emabot/strategy.py   15m trend, 5m pullback-signaal, kenmerken voor het model
-emabot/broker.py     paper-positie: SL / TP / time-out, fees, slippage
-emabot/learner.py    het lerende model (schaduw-trades -> verwachte R per RR)
+emabot/strategy.py   15m trend, chop-filter, 5m pullback-signaal, kenmerken voor het model
+emabot/broker.py     entry-orders (market / break), SL / TP / time-out, fees, slippage
+emabot/learner.py    het lerende model + track record ("eerst bewijzen")
 emabot/agent.py      verwerkt candles: entries, exits, leren, beslissen
+emabot/optimize.py   grid search met train/test-splitsing
 emabot/journal.py    SQLite journaal: signalen, trades, status
 emabot/report.py     statistieken
 ```

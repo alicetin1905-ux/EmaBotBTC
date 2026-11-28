@@ -1,3 +1,4 @@
+import json
 import math
 
 import numpy as np
@@ -97,7 +98,7 @@ def test_tracker_roundtrip():
 
 # ------------------------------------------------------------------ strategy
 def test_long_pullback_signal_when_candle_pierces_both_emas():
-    cfg = Config(max_sl_atr=10)  # synthetische data heeft een heel kleine ATR
+    cfg = Config(max_sl_atr=10, min_sl_pct=0.001, min_trend_spread_atr=0.0)  # synthetisch: kleine ATR
     df5 = candles(np.linspace(60000, 62000, 120), M5, wick=5)
     df15 = candles(np.linspace(59000, 62000, 60), M15, start=df5.open_time[0] - 20 * M15, wick=5)
     frame = strategy.prepare(df5, df15, cfg)
@@ -108,6 +109,7 @@ def test_long_pullback_signal_when_candle_pierces_both_emas():
     frame.loc[i, "low"] = min(row.ema_fast, row.ema_slow) - 10
     frame.loc[i, "close"] = max(row.ema_fast, row.ema_slow) + 5
     frame.loc[i, "high"] = frame.loc[i, "close"] + 2
+    frame = strategy.add_signals(frame, cfg)
     sig = strategy.detect(frame, i, cfg)
     assert sig is not None and sig.side == "long"
     assert sig.stop < frame.loc[i, "low"]
@@ -125,6 +127,7 @@ def test_no_signal_against_trend():
     # 'long-achtige' candle in een downtrend -> geen signaal
     frame.loc[i, "low"] = min(row.ema_fast, row.ema_slow) - 10
     frame.loc[i, "close"] = max(row.ema_fast, row.ema_slow) + 5
+    frame = strategy.add_signals(frame, cfg)
     assert strategy.detect(frame, i, cfg) is None
 
 
@@ -137,7 +140,7 @@ def test_15m_alignment_uses_only_closed_candles():
 
 # ------------------------------------------------------------------ learner
 def test_learner_learns_to_skip_bad_signals():
-    cfg = Config(min_samples=50, half_life=10_000)
+    cfg = Config(min_samples=50, half_life=10_000, learner_mode="filter")
     lr = Learner(cfg)
     rng = np.random.default_rng(1)
     for _ in range(400):
@@ -150,16 +153,42 @@ def test_learner_learns_to_skip_bad_signals():
     assert not lr.decide(bad).take
 
 
-def test_learning_phase_observe_only_by_default():
-    d = Learner(Config()).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
+def test_learning_phase():
+    d = Learner(Config(trade_during_learning=False)).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
     assert d.phase == "learning" and not d.take
-    d = Learner(Config(trade_during_learning=True)).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
-    assert d.take and d.rr == 2.0
+    d = Learner(Config()).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
+    assert d.take and d.rr == 3.0
+
+
+def _trained(cfg, good_r, bad_r, n=300):
+    lr = Learner(cfg)
+    rng = np.random.default_rng(2)
+    for _ in range(n):
+        f = {k: float(rng.normal()) for k in FEATURE_NAMES}
+        good = f["trend15_spread"] > 0
+        pred = lr.predict(f)
+        exp_r, m_rr = (None, None) if pred is None else (max(pred.values()), max(pred, key=pred.get))
+        lr.add_sample(f, {rr: (good_r if good else bad_r) + rng.normal(0, 0.3) for rr in cfg.rr_candidates},
+                      exp_r, m_rr)
+    return lr
+
+
+def test_auto_gate_turns_on_only_with_proven_track_record():
+    cfg = Config(min_samples=50, half_life=10_000)
+    bad = dict.fromkeys(FEATURE_NAMES, 0.0) | {"trend15_spread": -2.0}
+    lr = _trained(cfg, 0.8, -0.8)        # echt voorspelbaar -> filter gaat aan
+    assert lr.filter_active()
+    assert not lr.decide(bad).take and lr.decide(bad).phase == "model"
+    lr = _trained(cfg, -0.2, -0.2)       # niets te voorspellen -> filter blijft uit, alles nemen
+    assert not lr.filter_active()
+    d = lr.decide(bad)
+    assert d.take and d.phase == "observe" and d.rr == 3.0
 
 
 # ------------------------------------------------------------------ agent
 def test_agent_end_to_end_and_restart_is_identical():
-    cfg = Config(min_samples=20, trade_during_learning=True)
+    cfg = Config(min_samples=20, learner_mode="filter", min_expected_r=-1.0, min_trend_spread_atr=0.0,
+                 require_5m_align=False, max_sl_atr=10)
     df5, df15 = synthetic_market()
     frame = strategy.prepare(df5, df15, cfg)
 
@@ -180,3 +209,59 @@ def test_agent_end_to_end_and_restart_is_identical():
     assert [r["pnl"] for r in j1.trades()] == pytest.approx([r["pnl"] for r in j2.trades()])
     # balans = start + som van pnl
     assert a1.balance == pytest.approx(cfg.starting_balance + sum(r["pnl"] for r in j1.trades()))
+
+
+# ------------------------------------------------------------------ optimizer
+@pytest.mark.parametrize("kw", [
+    {"entry_mode": "market", "min_sl_pct": 0.001, "min_trend_spread_atr": 0.0, "require_5m_align": False},
+    {"min_trend_spread_atr": 0.3},
+    {"entry_mode": "break", "min_sl_action": "widen", "min_sl_pct": 0.003, "sl_lookback": 5},
+    {"long_touch": "ema9", "short_touch": "ema9", "min_trend_spread_atr": 0.0, "trend_require_close": False},
+])
+def test_fast_evaluator_matches_agent_shadow_trades(kw):
+    from emabot.optimize import evaluate_signals
+
+    cfg = Config(max_sl_atr=10, **kw)
+    df5, df15 = synthetic_market(2500, seed=3)
+    frame = strategy.prepare(df5, df15, cfg)
+    j = Journal(":memory:")
+    Agent(cfg, j, "backtest").process(frame)
+    agent_out = {r["time"]: json.loads(r["outcomes"]) for r in j.signals() if r["resolved"] == 1}
+
+    fast = evaluate_signals(frame, cfg)
+    fast = fast[fast.i >= 60]
+    assert len(agent_out) > 5 and len(fast) == len(agent_out)
+    for _, row in fast.iterrows():
+        a = agent_out[int(row.time)]
+        for rr in cfg.rr_candidates:
+            assert row[float(rr)] == pytest.approx(a[str(float(rr))])
+
+
+def test_break_entry_fill_rules():
+    from emabot.broker import fill_entry
+
+    p = {"side": "long", "stop": 99.0, "mode": "break", "trigger": 101.0, "bars_left": 2}
+    assert fill_entry(p, 100.0, 100.5, 99.5, 0) == ("wait", None)
+    assert fill_entry(p, 100.0, 101.5, 99.5, 0) == ("fill", 101.0)
+    assert fill_entry(p, 102.0, 102.5, 101.5, 0) == ("fill", 102.0)      # gap boven trigger
+    assert fill_entry(p, 100.0, 100.5, 98.5, 0) == ("cancel", None)      # stop eerst
+    assert fill_entry(dict(p, bars_left=1), 100.0, 100.5, 99.5, 0) == ("cancel", None)  # verlopen
+
+
+def test_okx_pagination_has_no_gaps(monkeypatch):
+    from emabot import data
+
+    now = 1_700_100_000_000 // M5 * M5
+
+    def fake_get(url, params, retries=3):
+        after = params.get("after", now)
+        ts_ = [after - k * M5 for k in range(1, params["limit"] + 1)]
+        return {"code": "0", "data": [[str(t), "1", "2", "0.5", "1.5", "10", "0.1", "0", "1"] for t in ts_]}
+
+    monkeypatch.setattr(data, "_get", fake_get)
+    monkeypatch.setattr(data.time, "time", lambda: now / 1000)
+    start = now - 2000 * M5
+    df = data.MarketData("okx_swap").history("BTCUSDT", "5m", start, now)
+    assert df.open_time.iloc[0] == start
+    assert (df.open_time.diff().dropna() == M5).all()
+    assert len(df) == 2000

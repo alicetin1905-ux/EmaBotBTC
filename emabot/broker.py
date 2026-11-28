@@ -14,6 +14,33 @@ def fee_r(entry: float, exit: float, risk: float, entry_fee: float, exit_fee: fl
     return (entry_fee * entry + exit_fee * exit) / risk
 
 
+def fill_entry(p: dict, o: float, h: float, low: float, slippage: float) -> tuple[str, float | None]:
+    """Probeert een entry-order te vullen op een candle.
+
+    p: {"side", "stop", "mode": "market"|"break", "trigger", "bars_left"}
+    Geeft ("fill", prijs), ("wait", None) of ("cancel", None).
+    """
+    d = 1 if p["side"] == "long" else -1
+    stop = p["stop"]
+    if p.get("mode", "market") == "market":
+        entry = o * (1 + d * slippage)
+        if d * (entry - stop) <= 0:
+            return "cancel", None          # prijs al voorbij de stop
+        return "fill", entry
+    trig = p["trigger"]
+    if d * (o - trig) >= 0:                # gap voorbij trigger -> vullen op de open
+        if d * (o - stop) <= 0:
+            return "cancel", None
+        return "fill", o * (1 + d * slippage)
+    if (h >= trig) if d == 1 else (low <= trig):
+        return "fill", trig * (1 + d * slippage)
+    if (low <= stop) if d == 1 else (h >= stop):
+        return "cancel", None              # stop geraakt voordat de break kwam
+    if p.get("bars_left", 1) <= 1:
+        return "cancel", None              # order verlopen
+    return "wait", None
+
+
 @dataclass
 class Tracker:
     """Volgt één entry met meerdere mogelijke targets (één per RR)."""

@@ -11,13 +11,12 @@ Live en backtest gebruiken exact dezelfde code; alleen de bron van de candles ve
 
 from __future__ import annotations
 
-import json
 import logging
 from datetime import datetime, timezone
 
 import pandas as pd
 
-from .broker import Tracker
+from .broker import Tracker, fill_entry
 from .config import Config
 from .journal import Journal
 from .learner import Learner
@@ -37,8 +36,8 @@ class Agent:
         self.j = journal
         self.source = source
         self.learner = Learner(cfg)
-        for feats, outcomes in journal.resolved_samples():
-            self.learner.add_sample(feats, outcomes)
+        for feats, outcomes, exp_r, model_rr in journal.resolved_samples():
+            self.learner.add_sample(feats, outcomes, exp_r, model_rr)
 
         st = journal.get(f"state:{source}") or {}
         self.balance: float = st.get("balance", cfg.starting_balance)
@@ -87,12 +86,18 @@ class Agent:
         t, o, h, l, c = int(bar.open_time), float(bar.open), float(bar.high), float(bar.low), float(bar.close)
         slip = self.cfg.slippage_bps / 10_000
 
-        # 1. entries vullen op de open van deze candle
+        # 1. openstaande entry-orders vullen (market: op de open, break: als trigger geraakt wordt)
+        still_pending = []
         for p in self.pending:
-            d = 1 if p["side"] == "long" else -1
-            entry = o * (1 + d * slip)
-            if (d == 1 and entry <= p["stop"]) or (d == -1 and entry >= p["stop"]):
-                self.j.resolve_signal(p["signal_id"], None)  # prijs al voorbij stop -> ongeldig
+            status, entry = fill_entry(p, o, h, l, slip)
+            if status == "wait":
+                p["bars_left"] = p.get("bars_left", 1) - 1
+                still_pending.append(p)
+                continue
+            if status == "cancel":
+                self.j.resolve_signal(p["signal_id"], None)
+                if p["take"]:
+                    self._event(f"[{ts(t)}] order {p['side'].upper()} geannuleerd (niet getriggerd)")
                 continue
             self.j.set_signal_entry(p["signal_id"], entry)
             self.shadows[str(p["signal_id"])] = Tracker(
@@ -100,7 +105,7 @@ class Agent:
                 self.cfg.max_bars_in_trade, self.cfg.taker_fee, slip, self.cfg.maker_fee)
             if p["take"] and self.position is None:
                 self._open_position(p, entry, t)
-        self.pending = []
+        self.pending = still_pending
 
         # 2. positie bijwerken
         if self.position:
@@ -116,8 +121,8 @@ class Agent:
             if tr.done:
                 outcomes = tr.outcomes()
                 self.j.resolve_signal(int(sid), outcomes)
-                row = self.j.db.execute("SELECT features FROM signals WHERE id=?", (int(sid),)).fetchone()
-                self.learner.add_sample(json.loads(row["features"]), outcomes)
+                feats, exp_r, model_rr = self.j.sample(int(sid))
+                self.learner.add_sample(feats, outcomes, exp_r, model_rr)
                 del self.shadows[sid]
 
         # 4. nieuw signaal?
@@ -125,14 +130,16 @@ class Agent:
         if sig is None:
             return
         dec = self.learner.decide(sig.features)
-        busy = self.position is not None
+        busy = self.position is not None or any(p["take"] for p in self.pending)
         decision = "taken" if dec.take and not busy else ("blocked" if dec.take else "skipped")
         reason = dec.reason + (" | al in positie" if decision == "blocked" else "")
         sid = self.j.add_signal(self.source, sig.time, sig.side, sig.features, decision, dec.phase,
-                                reason, dec.rr, dec.expected_r, sig.stop)
+                                reason, dec.rr, dec.expected_r, sig.stop, dec.model_rr)
         self.pending.append({"signal_id": sid, "side": sig.side, "stop": sig.stop,
-                             "take": decision == "taken", "rr": dec.rr})
-        self._event(f"[{ts(t)}] SIGNAAL {sig.side.upper()} @ {sig.signal_close:.1f} stop {sig.stop:.1f} -> "
+                             "take": decision == "taken", "rr": dec.rr, "mode": self.cfg.entry_mode,
+                             "trigger": sig.trigger, "bars_left": self.cfg.break_valid_bars})
+        entry_txt = f"break {sig.trigger:.1f}" if self.cfg.entry_mode == "break" else f"@ {sig.signal_close:.1f}"
+        self._event(f"[{ts(t)}] SIGNAAL {sig.side.upper()} {entry_txt} stop {sig.stop:.1f} -> "
                     f"{decision.upper()} ({reason})")
 
     # ------------------------------------------------------------ positie

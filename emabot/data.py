@@ -93,8 +93,8 @@ class OkxSwap:
         rows: list[list] = []
         after: int | None = None
         if start_ms is not None:
-            # haal vanaf start_ms tot 'limit' candles verder
-            after = start_ms + (limit + 1) * INTERVAL_MS[interval]
+            # 'after' is exclusief: levert candles start_ms .. start_ms + (limit-1) * interval
+            after = start_ms + limit * INTERVAL_MS[interval]
         while len(rows) < limit:
             params = {"instId": inst, "bar": bar, "limit": self.limit}
             if after is not None:
@@ -181,3 +181,26 @@ class MarketData:
         df = _frame(self._call(fn), interval)
         df = df[(df["open_time"] >= start_ms) & (df["close_time"] <= end_ms)]
         return df.reset_index(drop=True)
+
+
+def cached_history(md: MarketData, symbol: str, interval: str, start_ms: int,
+                   cache_dir: str = "data/cache") -> pd.DataFrame:
+    """Zoals MarketData.history, maar bewaart candles lokaal zodat herhaalde backtests snel zijn."""
+    from pathlib import Path
+
+    path = Path(cache_dir) / f"{symbol}_{interval}.csv.gz"
+    step = INTERVAL_MS[interval]
+    now = int(time.time() * 1000)
+    df = pd.read_csv(path) if path.exists() else pd.DataFrame(columns=COLUMNS)
+    parts = [df]
+    if df.empty or int(df["open_time"].min()) > start_ms + step:
+        end = int(df["open_time"].min()) if not df.empty else now
+        parts.append(md.history(symbol, interval, start_ms, end))
+    if not df.empty and int(df["close_time"].max()) < now - step:
+        parts.append(md.history(symbol, interval, int(df["open_time"].max()) + step, now))
+    out = pd.concat([p for p in parts if not p.empty], ignore_index=True)
+    out = out.astype({"open_time": "int64", "close_time": "int64"})
+    out = out.drop_duplicates("open_time").sort_values("open_time").reset_index(drop=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(path, index=False)
+    return out[out["open_time"] >= start_ms].reset_index(drop=True)

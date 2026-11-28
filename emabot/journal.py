@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS signals (
     reason      TEXT,
     chosen_rr   REAL,
     expected_r  REAL,
+    model_rr    REAL,                   -- RR die het model het beste vond
     entry       REAL,
     stop        REAL,
     outcomes    TEXT,                   -- json {rr: R na fees}
@@ -59,6 +60,9 @@ class Journal:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(signals)")}
+        if "model_rr" not in cols:  # migratie van oudere databases
+            self.db.execute("ALTER TABLE signals ADD COLUMN model_rr REAL")
         self.db.commit()
 
     def commit(self) -> None:
@@ -73,11 +77,13 @@ class Journal:
         self.db.execute("INSERT OR REPLACE INTO kv(key, value) VALUES(?, ?)", (key, json.dumps(value)))
 
     # ------------------------------------------------------------ signals
-    def add_signal(self, source, time, side, features, decision, phase, reason, chosen_rr, expected_r, stop) -> int:
+    def add_signal(self, source, time, side, features, decision, phase, reason, chosen_rr, expected_r, stop,
+                   model_rr=None) -> int:
         cur = self.db.execute(
-            "INSERT INTO signals(source,time,side,features,decision,phase,reason,chosen_rr,expected_r,stop)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (source, time, side, json.dumps(features), decision, phase, reason, chosen_rr, expected_r, stop),
+            "INSERT INTO signals(source,time,side,features,decision,phase,reason,chosen_rr,expected_r,stop,model_rr)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            (source, time, side, json.dumps(features), decision, phase, reason, chosen_rr, expected_r, stop,
+             model_rr),
         )
         return int(cur.lastrowid)
 
@@ -90,12 +96,17 @@ class Journal:
             (json.dumps({str(k): v for k, v in (outcomes or {}).items()}), 1 if outcomes else -1, signal_id),
         )
 
-    def resolved_samples(self) -> list[tuple[dict, dict]]:
+    def resolved_samples(self) -> list[tuple[dict, dict, float | None, float | None]]:
+        """(features, outcomes, voorspelde R, RR van het model) per afgerond signaal."""
         rows = self.db.execute(
-            "SELECT features, outcomes FROM signals WHERE resolved=1 ORDER BY time, id"
+            "SELECT features, outcomes, expected_r, model_rr FROM signals WHERE resolved=1 ORDER BY time, id"
         ).fetchall()
-        return [(json.loads(r["features"]), {float(k): v for k, v in json.loads(r["outcomes"]).items()})
-                for r in rows]
+        return [(json.loads(r["features"]), {float(k): v for k, v in json.loads(r["outcomes"]).items()},
+                 r["expected_r"], r["model_rr"]) for r in rows]
+
+    def sample(self, signal_id: int) -> tuple[dict, float | None, float | None]:
+        r = self.db.execute("SELECT features, expected_r, model_rr FROM signals WHERE id=?", (signal_id,)).fetchone()
+        return json.loads(r["features"]), r["expected_r"], r["model_rr"]
 
     def signals(self, source: str | None = None) -> list[sqlite3.Row]:
         q, args = "SELECT * FROM signals", ()

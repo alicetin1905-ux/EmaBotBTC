@@ -8,11 +8,16 @@ bijgehouden welk resultaat in R (na fees) eruit gekomen zou zijn. Daardoor krijg
 voor elk signaal volledige feedback en leert het ook van trades die het heeft overgeslagen.
 
 Per RR wordt een (recency-gewogen) ridge-regressie gefit: features van het signaal ->
-verwachte R. Bij een nieuw signaal:
-  * te weinig data (< min_samples)  -> leerfase: alleen observeren (of traden met default RR
-                                      als trade_during_learning=True)
-  * daarna                         -> kies de RR met hoogste verwachte R;
-                                      is die < min_expected_r -> trade overslaan
+verwachte R.
+
+Het model moet zich eerst BEWIJZEN (learner_mode="auto"):
+  * < min_samples signalen        -> leerfase (traden met default RR als trade_during_learning)
+  * daarna voorspelt het model bij elk signaal de verwachte R, maar de agent blijft alles
+    nemen met de default RR ("observe") en houdt een track record bij.
+  * pas als de signalen die het model goedkeurde aantoonbaar beter uitpakten dan alles
+    nemen (laatste gate_window voorspellingen), gaat het filter aan ("model"): dan kiest
+    het model de RR en slaat het trades met verwachte R < min_expected_r over.
+  * valt het track record terug, dan gaat het filter weer uit.
 """
 
 from __future__ import annotations
@@ -30,9 +35,10 @@ class Decision:
     take: bool
     rr: float
     expected_r: float | None
-    phase: str            # "learning" | "model"
+    phase: str            # "learning" | "observe" | "model"
     reason: str
     predictions: dict[float, float] | None = None
+    model_rr: float | None = None
 
 
 class Learner:
@@ -43,9 +49,11 @@ class Learner:
         self.Y: list[list[float]] = []   # per sample: R per kandidaat-RR
         self._model = None
         self._dirty = True
+        self.track: list[tuple[float, float, dict]] = []   # (voorspelde R, model-RR, uitkomsten)
 
     # ------------------------------------------------------------ data
-    def add_sample(self, features: dict[str, float], outcomes: dict) -> None:
+    def add_sample(self, features: dict[str, float], outcomes: dict,
+                   expected_r: float | None = None, model_rr: float | None = None) -> None:
         y = []
         for rr in self.rrs:
             v = outcomes.get(rr, outcomes.get(str(rr)))
@@ -55,6 +63,8 @@ class Learner:
         self.X.append([float(features.get(n, 0.0)) for n in FEATURE_NAMES])
         self.Y.append(y)
         self._dirty = True
+        if expected_r is not None and model_rr is not None:
+            self.track.append((float(expected_r), float(model_rr), dict(zip(self.rrs, y))))
 
     @property
     def n_samples(self) -> int:
@@ -96,20 +106,50 @@ class Learner:
         preds = z @ m["coef"]
         return {rr: float(p) for rr, p in zip(self.rrs, preds)}
 
+    # ------------------------------------------------------------ track record
+    def gate(self) -> dict:
+        """Vergelijkt (out-of-sample) de door het model goedgekeurde signalen met alles nemen."""
+        recent = self.track[-self.cfg.gate_window:]
+        dflt = float(self.cfg.default_rr)
+        approved = [o[rr] for e, rr, o in recent if e >= self.cfg.min_expected_r]
+        base = [o[dflt] for _, _, o in recent]
+        g = {"n": len(recent), "n_approved": len(approved),
+             "approved_mean": float(np.mean(approved)) if approved else float("nan"),
+             "base_mean": float(np.mean(base)) if base else float("nan")}
+        if len(approved) < self.cfg.gate_min_approved:
+            g["active"], g["why"] = False, f"{len(approved)}/{self.cfg.gate_min_approved} goedgekeurde voorspellingen"
+        elif g["approved_mean"] <= 0 or g["approved_mean"] < g["base_mean"] + self.cfg.gate_margin:
+            g["active"], g["why"] = False, "model-keuzes nog niet aantoonbaar beter"
+        else:
+            g["active"], g["why"] = True, "model-keuzes beter dan alles nemen"
+        return g
+
+    def filter_active(self) -> bool:
+        if self.cfg.learner_mode == "filter":
+            return True
+        if self.cfg.learner_mode == "off":
+            return False
+        return self.gate()["active"]
+
     # ------------------------------------------------------------ beslissen
     def decide(self, features: dict[str, float]) -> Decision:
+        dflt = float(self.cfg.default_rr)
         preds = self.predict(features)
         if preds is None:
             how = "traden met default RR" if self.cfg.trade_during_learning else "alleen observeren"
-            return Decision(self.cfg.trade_during_learning, float(self.cfg.default_rr), None, "learning",
+            return Decision(self.cfg.trade_during_learning, dflt, None, "learning",
                             f"leerfase {self.n_samples}/{self.cfg.min_samples}: {how}")
         best_rr = max(preds, key=preds.get)
         best = preds[best_rr]
+        if not self.filter_active():
+            return Decision(True, dflt, best, "observe",
+                            f"model observeert (zou {'nemen' if best >= self.cfg.min_expected_r else 'overslaan'}:"
+                            f" {best:+.2f}R bij RR {best_rr})", preds, best_rr)
         if best >= self.cfg.min_expected_r:
             return Decision(True, best_rr, best, "model",
-                            f"verwachte R {best:+.2f} bij RR {best_rr}", preds)
+                            f"verwachte R {best:+.2f} bij RR {best_rr}", preds, best_rr)
         return Decision(False, best_rr, best, "model",
-                        f"overgeslagen: beste verwachte R {best:+.2f} < {self.cfg.min_expected_r}", preds)
+                        f"overgeslagen: beste verwachte R {best:+.2f} < {self.cfg.min_expected_r}", preds, best_rr)
 
     # ------------------------------------------------------------ inzicht
     def summary(self) -> dict:

@@ -5,6 +5,7 @@
   python main.py backtest --days 60   # strategie + leren testen op historische data
   python main.py backtest --days 90 --warm-start   # en de lessen meenemen naar live
   python main.py stats                # resultaten en wat het model geleerd heeft
+  python main.py optimize --apply     # beste strategie-variant zoeken en toepassen
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from emabot.agent import Agent
 from emabot.config import Config
 from emabot.journal import Journal
 from emabot.report import print_report
-from emabot.runner import run_backtest, run_live
+from emabot.runner import run_backtest, run_live, run_optimize
 
 
 def main() -> None:
@@ -35,6 +36,11 @@ def main() -> None:
 
     sub.add_parser("stats", help="toon resultaten van live paper trading")
 
+    p_opt = sub.add_parser("optimize", help="beste strategie-variant zoeken (train/test-splitsing)")
+    p_opt.add_argument("--days", type=int, default=365)
+    p_opt.add_argument("--test-days", type=int, default=90, help="laatste x dagen alleen voor controle")
+    p_opt.add_argument("--apply", action="store_true", help="beste variant opslaan in config.json")
+
     args = ap.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -49,6 +55,8 @@ def main() -> None:
         if not args.verbose:
             logging.getLogger("emabot.agent").setLevel(logging.WARNING)
         run_backtest(cfg, args.days, warm_start_live=args.warm_start)
+    elif args.cmd == "optimize":
+        run_optimize(cfg, args.days, args.test_days, args.apply, args.config)
     elif args.cmd == "stats":
         j = Journal(cfg.db_path)
         agent = Agent(cfg, j, source="live")

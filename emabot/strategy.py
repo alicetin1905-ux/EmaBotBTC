@@ -1,15 +1,18 @@
 """EMA9/EMA21 pullback-strategie.
 
-1. Trend op 15m:  UP   als EMA9 > EMA21 en close > EMA21
-                  DOWN als EMA9 < EMA21 en close < EMA21
+1. Trend op 15m:  UP   als EMA9 > EMA21 (en optioneel close > EMA21)
+                  DOWN als EMA9 < EMA21 (en optioneel close < EMA21)
+   Optioneel chop-filter: EMA's moeten genoeg uit elkaar liggen / EMA21 moet hellen.
 2. Entry op 5m (alleen in de richting van de 15m trend):
-   LONG  - candle prikt omlaag door de EMA's (standaard: door BEIDE, low <= min(EMA9, EMA21))
+   LONG  - candle prikt omlaag door de EMA's ("both": door beide, "ema9": alleen EMA9)
            en sluit weer boven beide EMA's (afwijzing = pullback voorbij).
-   SHORT - candle prikt omhoog naar EMA9 (high >= EMA9; of door beide als short_touch="both")
-           en sluit weer onder beide EMA's.
-   Entry = open van de volgende 5m candle.
-   SL    = low (long) / high (short) van de signaalcandle -/+ buffer * ATR.
-   TP    = entry +/- RR * risico, waarbij RR door het lerende model gekozen wordt.
+   SHORT - candle prikt omhoog door de EMA's en sluit weer onder beide EMA's.
+   Optioneel: 5m EMA9/EMA21 moeten ook in trendrichting liggen.
+3. Entry: "market" = open van de volgende candle,
+          "break"  = stop-order boven de high (long) / onder de low (short) van de signaalcandle.
+4. SL: laagste low / hoogste high van de laatste `sl_lookback` candles -/+ buffer * ATR,
+   minimaal `min_sl_pct` van de prijs (te krap -> overslaan of verbreden).
+5. TP: entry +/- RR * risico, RR door het lerende model gekozen.
 """
 
 from __future__ import annotations
@@ -47,6 +50,7 @@ class Signal:
     side: str            # "long" | "short"
     signal_close: float
     stop: float
+    trigger: float       # entry-niveau bij entry_mode="break" (anders = close)
     atr: float
     features: dict[str, float]
 
@@ -56,7 +60,7 @@ class Signal:
 
 
 def prepare(df5: pd.DataFrame, df15: pd.DataFrame, cfg: Config) -> pd.DataFrame:
-    """Berekent indicatoren op beide timeframes en zet de laatst GESLOTEN 15m candle naast elke 5m candle."""
+    """Indicatoren op beide timeframes; de laatst GESLOTEN 15m candle naast elke 5m candle; signalen."""
     d5 = df5.copy()
     d5["ema_fast"] = ema(d5["close"], cfg.ema_fast)
     d5["ema_slow"] = ema(d5["close"], cfg.ema_slow)
@@ -69,10 +73,7 @@ def prepare(df5: pd.DataFrame, df15: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     d15["t_atr"] = atr(d15, cfg.atr_period)
     d15["t_slope"] = d15["t_ema_slow"].diff(3)
     d15["t_close"] = d15["close"]
-    up = (d15["t_ema_fast"] > d15["t_ema_slow"]) & (d15["close"] > d15["t_ema_slow"])
-    down = (d15["t_ema_fast"] < d15["t_ema_slow"]) & (d15["close"] < d15["t_ema_slow"])
-    d15["trend"] = np.where(up, 1, np.where(down, -1, 0))
-    d15 = d15[["close_time", "t_ema_fast", "t_ema_slow", "t_atr", "t_slope", "t_close", "trend"]]
+    d15 = d15[["close_time", "t_ema_fast", "t_ema_slow", "t_atr", "t_slope", "t_close"]]
     d15 = d15.rename(columns={"close_time": "t_close_time"})
 
     # 5m candle sluit op close_time; gebruik alleen 15m candles die op dat moment al gesloten zijn
@@ -82,61 +83,94 @@ def prepare(df5: pd.DataFrame, df15: pd.DataFrame, cfg: Config) -> pd.DataFrame:
         left_on="close_time",
         right_on="t_close_time",
         direction="backward",
-    )
-    merged["trend"] = merged["trend"].fillna(0).astype(int)
-    return merged.reset_index(drop=True)
+    ).reset_index(drop=True)
+    return add_signals(merged, cfg)
 
 
-def _raw_signal(row, cfg: Config) -> int:
-    """+1 long, -1 short, 0 niets - puur op basis van één candle."""
-    trend = int(row.trend)
-    if trend == 0 or pd.isna(row.ema_slow):
-        return 0
-    e9, e21 = row.ema_fast, row.ema_slow
-    lo_ema, hi_ema = min(e9, e21), max(e9, e21)
-    if trend == 1:
-        touched = row.low <= (lo_ema if cfg.long_touch == "both" else e9)
-        if touched and row.close > hi_ema:
-            return 1
+def add_signals(f: pd.DataFrame, cfg: Config) -> pd.DataFrame:
+    """Voegt (gevectoriseerd) de kolommen trend, sig (+1/-1/0), stop en trigger toe."""
+    f = f.copy()
+    tf, ts_, tc, tatr = f["t_ema_fast"], f["t_ema_slow"], f["t_close"], f["t_atr"]
+    up = tf > ts_
+    down = tf < ts_
+    if cfg.trend_require_close:
+        up &= tc > ts_
+        down &= tc < ts_
+    trend = np.where(up, 1, np.where(down, -1, 0))
+    f["trend"] = trend
+
+    e9, e21 = f["ema_fast"], f["ema_slow"]
+    lo, hi = np.minimum(e9, e21), np.maximum(e9, e21)
+    long_ok = (trend == 1) & (f["low"] <= (lo if cfg.long_touch == "both" else e9)) & (f["close"] > hi)
+    short_ok = (trend == -1) & (f["high"] >= (hi if cfg.short_touch == "both" else e9)) & (f["close"] < lo)
+
+    # chop-filter op 15m
+    spread15 = (tf - ts_).abs() / tatr
+    slope15 = trend * f["t_slope"] / tatr
+    strong = (spread15 >= cfg.min_trend_spread_atr) & (slope15.fillna(0) >= cfg.min_trend_slope_atr)
+    long_ok &= strong
+    short_ok &= strong
+    if cfg.require_5m_align:
+        long_ok &= e9 > e21
+        short_ok &= e9 < e21
+
+    raw = pd.Series(np.where(long_ok, 1, np.where(short_ok, -1, 0)), index=f.index)
+    if cfg.require_fresh_signal:
+        raw = raw.where(raw != raw.shift(1), 0)
+
+    a = f["atr"]
+    n = max(int(cfg.sl_lookback), 1)
+    lowest = f["low"].rolling(n, min_periods=1).min()
+    highest = f["high"].rolling(n, min_periods=1).max()
+    stop = np.where(raw == 1, lowest - cfg.sl_buffer_atr * a, highest + cfg.sl_buffer_atr * a)
+    if cfg.entry_mode == "break":
+        tick = 0.0001 * f["close"]
+        trigger = np.where(raw == 1, f["high"] + tick, f["low"] - tick)
     else:
-        touched = row.high >= (hi_ema if cfg.short_touch == "both" else e9)
-        if touched and row.close < lo_ema:
-            return -1
-    return 0
+        trigger = f["close"].to_numpy()
+    d = raw.to_numpy()
+    min_dist = cfg.min_sl_pct * trigger
+    dist = d * (trigger - stop)
+    if cfg.min_sl_action == "widen":
+        too_tight = (d != 0) & (dist < min_dist)
+        stop = np.where(too_tight, trigger - d * min_dist, stop)
+        dist = d * (trigger - stop)
+        valid = dist > 0
+    else:
+        valid = (dist > 0) & (dist >= min_dist - 1e-9)
+    valid &= (dist / a) <= cfg.max_sl_atr
+    valid &= a.notna().to_numpy() & (a > 0).to_numpy()
+    sig = np.where(valid, d, 0)
+
+    f["sig"] = sig.astype(int)
+    f["stop"] = np.where(sig != 0, stop, np.nan)
+    f["trigger"] = np.where(sig != 0, trigger, np.nan)
+    return f
 
 
 def detect(frame: pd.DataFrame, i: int, cfg: Config) -> Signal | None:
-    """Kijkt of de gesloten candle op index i een entry-signaal geeft."""
+    """Geeft het signaal van de gesloten candle op index i (uit de kolommen van add_signals)."""
     row = frame.iloc[i]
-    d = _raw_signal(row, cfg)
+    d = int(row.sig)
     if d == 0:
         return None
-    if cfg.require_fresh_signal and i > 0 and _raw_signal(frame.iloc[i - 1], cfg) == d:
-        return None
-
-    a = float(row.atr)
-    if not a or math.isnan(a):
-        return None
-    if d == 1:
-        stop = float(row.low) - cfg.sl_buffer_atr * a
-        sl_dist = float(row.close) - stop
-    else:
-        stop = float(row.high) + cfg.sl_buffer_atr * a
-        sl_dist = stop - float(row.close)
-    if sl_dist <= 0 or sl_dist / row.close < cfg.min_sl_pct or sl_dist / a > cfg.max_sl_atr:
-        return None
-
+    stop, trigger = float(row.stop), float(row.trigger)
     return Signal(
         time=int(row.open_time),
         side="long" if d == 1 else "short",
         signal_close=float(row.close),
         stop=stop,
-        atr=a,
-        features=features(row, d, sl_dist, cfg),
+        trigger=trigger,
+        atr=float(row.atr),
+        features=features(row, d, abs(trigger - stop), trigger, cfg),
     )
 
 
-def features(row, d: int, sl_dist: float, cfg: Config) -> dict[str, float]:
+def signal_indices(frame: pd.DataFrame) -> np.ndarray:
+    return np.flatnonzero(frame["sig"].to_numpy() != 0)
+
+
+def features(row, d: int, sl_dist: float, ref_price: float, cfg: Config) -> dict[str, float]:
     rng = max(float(row.high - row.low), 1e-9)
     a = float(row.atr)
     t_atr = float(row.t_atr) if not pd.isna(row.t_atr) and row.t_atr else a
@@ -159,7 +193,7 @@ def features(row, d: int, sl_dist: float, cfg: Config) -> dict[str, float]:
         "rejection_wick": wick / rng,
         "close_vs_ema21": d * float(row.close - e21) / a,
         "sl_atr": sl_dist / a,
-        "fee_r": (cfg.taker_fee + cfg.maker_fee) * float(row.close) / sl_dist,
+        "fee_r": (cfg.taker_fee + cfg.maker_fee) * ref_price / sl_dist,
         "vol_pct": 100.0 * a / float(row.close),
         "volume_ratio": math.log(max(vol_ratio, 1e-3)),
         "touched_both": 1.0 if both else 0.0,

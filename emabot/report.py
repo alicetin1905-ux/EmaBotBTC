@@ -84,11 +84,16 @@ def print_report(journal: Journal, cfg: Config, source: str, balance: float | No
         print(f"  {k:<32}{_fmt(v) if v is not None else '-'}")
 
     learner = Learner(cfg)
-    for f, o in journal.resolved_samples():
-        learner.add_sample(f, o)
+    for f, o, e, m in journal.resolved_samples():
+        learner.add_sample(f, o, e, m)
     s = learner.summary()
     print("\n=== MODEL ===")
-    print(f"  leervoorbeelden     {s['n_samples']}  (filter actief vanaf {cfg.min_samples})")
+    print(f"  leervoorbeelden     {s['n_samples']}  (voorspellen vanaf {cfg.min_samples}, modus {cfg.learner_mode})")
+    g = learner.gate()
+    if g["n"]:
+        print(f"  track record        laatste {g['n']} voorspellingen: model-keuzes {g['approved_mean']:+.3f}R "
+              f"(n={g['n_approved']}) vs alles nemen {g['base_mean']:+.3f}R")
+    print(f"  filter actief       {'JA' if learner.filter_active() else 'nee'} ({g['why']})")
     if "mean_r_per_rr" in s:
         print("  gem. R per RR       " + "  ".join(f"{rr}:{r:+.3f}" for rr, r in s["mean_r_per_rr"].items()))
         print(f"  beste RR gemiddeld  {s['best_rr_overall']}")
