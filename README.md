@@ -104,8 +104,8 @@ Gemiddelde R per signaal na fees:
 | 5% | $1.875 | 35% | 14% | 3% |
 
 \* Monte Carlo: 10.000 keer de trades opnieuw getrokken (bootstrap). Dit gaat ervan uit dat
-de toekomst lijkt op de backtest. Bij 5:1 hefboomrisico (5% risico, stop 0.4% = 12.5× hefboom)
-kan een slechtere periode hard aankomen. Begin met 1% en verhoog pas als de paper-resultaten
+de toekomst lijkt op de backtest. Met 5% risico en een stop van 0.4% handel je met 12.5× hefboom;
+een slechtere periode komt dan hard aan. Begin met 1% en verhoog pas als de paper-resultaten
 het bevestigen.
 
 ### 5m trend / 15m (vorige standaard), ter vergelijking
