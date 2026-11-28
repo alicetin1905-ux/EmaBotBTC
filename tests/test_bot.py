@@ -16,6 +16,15 @@ from emabot.strategy import FEATURE_NAMES
 
 M5, M15 = 300_000, 900_000
 
+# Vaste test-instellingen (onafhankelijk van de standaardwaarden in config.py)
+TEST_BASE = dict(min_sl_pct=0.001, min_trend_spread_atr=0.0, sl_lookback=1, max_sl_atr=10, default_rr=2.0,
+                 long_touch="both", short_touch="ema9", entry_mode="market", require_5m_align=False,
+                 max_bars_in_trade=72)
+
+
+def C(**kw):
+    return Config(**(TEST_BASE | kw))
+
 
 # ------------------------------------------------------------------ helpers
 def candles(closes, step, start=1_700_000_000_000, wick=0.0):
@@ -98,7 +107,7 @@ def test_tracker_roundtrip():
 
 # ------------------------------------------------------------------ strategy
 def test_long_pullback_signal_when_candle_pierces_both_emas():
-    cfg = Config(max_sl_atr=10, min_sl_pct=0.001, min_trend_spread_atr=0.0)  # synthetisch: kleine ATR
+    cfg = C(max_sl_atr=10, min_sl_pct=0.001, min_trend_spread_atr=0.0)  # synthetisch: kleine ATR
     df5 = candles(np.linspace(60000, 62000, 120), M5, wick=5)
     df15 = candles(np.linspace(59000, 62000, 60), M15, start=df5.open_time[0] - 20 * M15, wick=5)
     frame = strategy.prepare(df5, df15, cfg)
@@ -117,7 +126,7 @@ def test_long_pullback_signal_when_candle_pierces_both_emas():
 
 
 def test_no_signal_against_trend():
-    cfg = Config()
+    cfg = C()
     df5 = candles(np.linspace(62000, 60000, 120), M5, wick=5)
     df15 = candles(np.linspace(63000, 60000, 60), M15, start=df5.open_time[0] - 20 * M15, wick=5)
     frame = strategy.prepare(df5, df15, cfg)
@@ -132,7 +141,7 @@ def test_no_signal_against_trend():
 
 
 def test_15m_alignment_uses_only_closed_candles():
-    cfg = Config()
+    cfg = C()
     df5, df15 = synthetic_market(300)
     frame = strategy.prepare(df5, df15, cfg)
     assert (frame["t_close_time"].dropna() <= frame.loc[frame["t_close_time"].notna(), "close_time"]).all()
@@ -140,7 +149,7 @@ def test_15m_alignment_uses_only_closed_candles():
 
 # ------------------------------------------------------------------ learner
 def test_learner_learns_to_skip_bad_signals():
-    cfg = Config(min_samples=50, half_life=10_000, learner_mode="filter")
+    cfg = C(min_samples=50, half_life=10_000, learner_mode="filter")
     lr = Learner(cfg)
     rng = np.random.default_rng(1)
     for _ in range(400):
@@ -154,10 +163,10 @@ def test_learner_learns_to_skip_bad_signals():
 
 
 def test_learning_phase():
-    d = Learner(Config(trade_during_learning=False)).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
+    d = Learner(C(trade_during_learning=False)).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
     assert d.phase == "learning" and not d.take
-    d = Learner(Config()).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
-    assert d.take and d.rr == 3.0
+    d = Learner(C()).decide(dict.fromkeys(FEATURE_NAMES, 0.0))
+    assert d.take and d.rr == 2.0
 
 
 def _trained(cfg, good_r, bad_r, n=300):
@@ -174,7 +183,7 @@ def _trained(cfg, good_r, bad_r, n=300):
 
 
 def test_auto_gate_turns_on_only_with_proven_track_record():
-    cfg = Config(min_samples=50, half_life=10_000)
+    cfg = C(min_samples=50, half_life=10_000)
     bad = dict.fromkeys(FEATURE_NAMES, 0.0) | {"trend15_spread": -2.0}
     lr = _trained(cfg, 0.8, -0.8)        # echt voorspelbaar -> filter gaat aan
     assert lr.filter_active()
@@ -182,12 +191,12 @@ def test_auto_gate_turns_on_only_with_proven_track_record():
     lr = _trained(cfg, -0.2, -0.2)       # niets te voorspellen -> filter blijft uit, alles nemen
     assert not lr.filter_active()
     d = lr.decide(bad)
-    assert d.take and d.phase == "observe" and d.rr == 3.0
+    assert d.take and d.phase == "observe" and d.rr == 2.0
 
 
 # ------------------------------------------------------------------ agent
 def test_agent_end_to_end_and_restart_is_identical():
-    cfg = Config(min_samples=20, learner_mode="filter", min_expected_r=-1.0, min_trend_spread_atr=0.0,
+    cfg = C(min_samples=20, learner_mode="filter", min_expected_r=-1.0, min_trend_spread_atr=0.0,
                  require_5m_align=False, max_sl_atr=10)
     df5, df15 = synthetic_market()
     frame = strategy.prepare(df5, df15, cfg)
@@ -221,7 +230,7 @@ def test_agent_end_to_end_and_restart_is_identical():
 def test_fast_evaluator_matches_agent_shadow_trades(kw):
     from emabot.optimize import evaluate_signals
 
-    cfg = Config(max_sl_atr=10, **kw)
+    cfg = C(max_sl_atr=10, **kw)
     df5, df15 = synthetic_market(2500, seed=3)
     frame = strategy.prepare(df5, df15, cfg)
     j = Journal(":memory:")

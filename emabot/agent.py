@@ -1,4 +1,4 @@
-"""De trading-agent: verwerkt gesloten 5m candles één voor één.
+"""De trading-agent: verwerkt gesloten candles (entry-timeframe, standaard 15m) één voor één.
 
 Volgorde per candle:
   1. openstaande entry-orders (van signaal op vorige candle) vullen op de open

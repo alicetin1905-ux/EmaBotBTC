@@ -4,20 +4,20 @@ Een paper-trading agent voor **BTCUSDT.P** (Binance USDT-M perpetual) die handel
 EMA9/EMA21 pullback-strategie en **leert van zijn eigen trades**. Er wordt nooit echt geld
 gebruikt: alle orders zijn gesimuleerd, inclusief fees en slippage.
 
-## Strategie (geoptimaliseerde standaardinstellingen)
+## Strategie (geoptimaliseerde standaardinstellingen: 1h trend, 15m entry)
 
 | Stap | Timeframe | Regel |
 |---|---|---|
-| 1. Trend | 15m | **UP** als EMA9 > EMA21 en close > EMA21 · **DOWN** omgekeerd |
-| 2. Chop-filter | 15m | EMA9 en EMA21 liggen minstens **1× ATR** uit elkaar (anders zijwaarts: niet traden) |
-| 3. Pullback | 5m | candle prikt door **beide** EMA's en sluit weer aan de trendkant van beide EMA's |
-| 4. Bevestiging | 5m | 5m EMA9/EMA21 liggen ook in trendrichting |
-| 5. Entry | 5m | **stop-order** net boven de high (long) / onder de low (short) van de signaalcandle, 3 candles geldig |
-| 6. Stop-loss | | voorbij de signaalcandle ± 0.1 × ATR, minimaal **0.25%** (krappere setups worden overgeslagen) |
-| 7. Take-profit | | **3R** (3 × het risico) · time-out na 6 uur |
+| 1. Trend | 1h | **UP** als EMA9 > EMA21 en close > EMA21 · **DOWN** omgekeerd |
+| 2. Chop-filter | 1h | EMA9 en EMA21 liggen minstens **1.5× ATR** uit elkaar (alleen sterke trends) |
+| 3. Pullback | 15m | candle raakt **EMA9** en sluit weer aan de trendkant van beide EMA's |
+| 4. Entry | 15m | **stop-order** net boven de high (long) / onder de low (short) van de signaalcandle, 3 candles geldig |
+| 5. Stop-loss | | voorbij de laagste low / hoogste high van de laatste 5 candles ± 0.1 × ATR, minimaal **0.40%** |
+| 6. Take-profit | | **2R** · time-out na 12 uur |
 
 Eén positie tegelijk. Standaard $1.000 start en 1% risico per trade.
-Alle regels zijn instelbaar in `config.json` (zie `config.example.json`).
+Alle regels zijn instelbaar in `config.json` (zie `config.example.json`). Wil je terug naar
+5m/15m, zet dan `trend_interval: "15m"` en `entry_interval: "5m"`.
 
 ## Hoe leert de agent?
 
@@ -49,7 +49,7 @@ pip install -r requirements.txt
 python main.py backtest --days 365 --warm-start  # backtest + lessen meenemen naar live
 python main.py live                              # live paper trading (laten draaien)
 python main.py stats                             # resultaten, track record van het model
-python main.py optimize --days 697 --test-days 150 [--apply]   # varianten opnieuw doorrekenen
+python main.py optimize --days 697 --test-days 150 [--apply]   # varianten opnieuw doorrekenen (gebruikt trend_interval/entry_interval uit config)
 ```
 
 * `live --once` verwerkt één ronde en stopt (geschikt voor cron).
@@ -68,37 +68,50 @@ dicht bij die van Binance, maar is niet identiek.
 
 ## Optimalisatie: eerlijke resultaten
 
-Data: 1 jan 2025 – 28 nov 2026 (OKX, 201.000 × 5m candles; BTC 94k → 60k).
+Data: 1 jan 2025 – 28 nov 2026 (OKX; BTC 94k → 60k).
 **Train** = jan 2025 – jun 2026 (hier is gekozen). **Test** = laatste 150 dagen (nooit gezien bij het kiezen).
 Gemiddelde R per signaal na fees:
 
 | Variant | Train | Test | Signalen per dag |
 |---|---|---|---|
-| Oorspronkelijke regels | −0.54 R | −0.62 R | ~17 |
-| **Geoptimaliseerd (nu standaard)** | **−0.04 R** | **−0.10 R** | ~0.3 |
+| 5m/15m, oorspronkelijke regels | −0.54 R | −0.62 R | ~17 |
+| 5m/15m, beste variant | −0.04 R | −0.10 R | ~0.3 |
+| 1h/15m, oorspronkelijke regels | −0.42 R | −0.48 R | ~8 |
+| **1h/15m, beste variant (nu standaard)** | **+0.29 R** | **+0.57 R** | ~0.15 |
 
-* Van de 2.304 varianten was **geen enkele winstgevend op de trainperiode**. In een tweede
-  ronde leken 561 varianten op train positief, maar dat was toeval: op de testperiode bleven
-  er maar 130 van over.
-* Het lerende model **verbeterde de resultaten niet** in de walk-forward test over 23
-  maanden. Daarom mag het nu pas filteren als het zich bewezen heeft.
-* De geoptimaliseerde variant verliest ±12× minder per signaal dan de oorspronkelijke,
-  maar heeft **geen bewezen edge**: hij is ongeveer break-even na fees.
+* **5m/15m:** geen enkele van 2.304 varianten was winstgevend op train. Varianten die in een
+  tweede ronde positief leken, bleven op test maar in 23% van de gevallen positief (toeval).
+* **1h/15m:** van de 1.450 varianten die op train positief waren, waren er op test **1.282 (88%)
+  ook positief**. Dat wijst op meer dan toeval: met minder ruis en ruimere stops wegen de fees
+  veel minder zwaar.
 
-### Risico per trade ($1.000 start, 180 trades, jan 2025 – nu)
+**Realistische agent** (één positie tegelijk, $1.000, 1% risico, jan 2025 – nu):
+**+16.5%**, 63 trades, winrate 49%, profit factor 1.42, max drawdown 7.4%, langste verliesreeks 5.
 
-| Risico/trade | Eindbalans backtest | Max drawdown | Kans op verlies* | Kans op −50%* | Kans < $100* |
-|---|---|---|---|---|---|
-| **1%** | **$922** | 23% | 63% | 1% | 0% |
-| 2% | $804 | 43% | 69% | 26% | 0% |
-| 5% | $384 | 81% | 79% | 79% | 18% |
+**Kanttekeningen:**
+* Op train is de variant alleen positief bij een chop-filter van 1.4–1.6 (bij 1.0–1.3 negatief).
+  Op test is elk filter vanaf 1.0 positief, dus de testperiode was gunstig voor deze strategie.
+* 63 trades in 23 maanden is weinig. Per kwartaal: 4 van de 8 kwartalen waren negatief.
+* De variant is gekozen uit 6.912 varianten. Een deel van het resultaat is daardoor waarschijnlijk geluk.
+* Het lerende model heeft hier nog te weinig data (~60 signalen per jaar) en staat in de leerfase.
 
-\* Monte Carlo: 10.000 keer 177 trades getrokken uit de echte trades (bootstrap).
+### Risico per trade (1h/15m, $1.000 start)
 
-Bij een strategie zonder bewezen edge vergroot een hoger risico alleen de schommelingen,
-niet de verwachte winst. Met 5% risico komen 11 verliezen op rij (dat gebeurde in de
-backtest) neer op −43%. Hou het risico op 1% totdat de paper-resultaten over een langere
-periode positief zijn.
+| Risico/trade | Eindbalans backtest | Max drawdown | Kans op verlies* | Kans op −50%* |
+|---|---|---|---|---|
+| **1%** | **$1.165** | 7% | 10% | 0% |
+| 2% | $1.339 | 15% | 10% | 0% |
+| 5% | $1.875 | 35% | 14% | 3% |
+
+\* Monte Carlo: 10.000 keer de trades opnieuw getrokken (bootstrap). Dit gaat ervan uit dat
+de toekomst lijkt op de backtest. Bij 5:1 hefboomrisico (5% risico, stop 0.4% = 12.5× hefboom)
+kan een slechtere periode hard aankomen. Begin met 1% en verhoog pas als de paper-resultaten
+het bevestigen.
+
+### 5m trend / 15m (vorige standaard), ter vergelijking
+
+$1.000 bij 1% → $922 (−7.8%), bij 5% → $384 (−62%). Bij een strategie zonder edge vergroot
+meer risico alleen het verlies.
 
 ## Opbouw
 
@@ -107,7 +120,7 @@ main.py              command line (live / backtest / stats / optimize)
 emabot/config.py     alle instellingen
 emabot/data.py       candles ophalen + lokale cache (Binance Futures / OKX / Binance spot)
 emabot/indicators.py EMA, ATR
-emabot/strategy.py   15m trend, chop-filter, 5m pullback-signaal, kenmerken voor het model
+emabot/strategy.py   trend, chop-filter, pullback-signaal, kenmerken voor het model
 emabot/broker.py     entry-orders (market / break), SL / TP / time-out, fees, slippage
 emabot/learner.py    het lerende model + track record ("eerst bewijzen")
 emabot/agent.py      verwerkt candles: entries, exits, leren, beslissen

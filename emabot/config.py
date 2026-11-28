@@ -12,8 +12,8 @@ class Config:
     # --- Markt / data ---
     symbol: str = "BTCUSDT"              # BTCUSDT.P = Binance USDT-M perpetual
     provider: str = "auto"               # auto | binance_futures | okx_swap | binance_spot
-    trend_interval: str = "15m"
-    entry_interval: str = "5m"
+    trend_interval: str = "1h"
+    entry_interval: str = "15m"
 
     # --- Indicatoren ---
     ema_fast: int = 9
@@ -21,25 +21,25 @@ class Config:
     atr_period: int = 14
 
     # --- Strategie ---
-    # Trend op 15m: "up" als EMA9 > EMA21 (en close > EMA21 als trend_require_close).
+    # Trend op trend_interval (1h): "up" als EMA9 > EMA21 (en close > EMA21 als trend_require_close).
     trend_require_close: bool = True
-    min_trend_spread_atr: float = 1.0    # chop-filter: |EMA9-EMA21| op 15m minimaal x * ATR(15m)
-    min_trend_slope_atr: float = 0.0     # chop-filter: EMA21 (15m) moet x * ATR hellen over 3 candles
-    # Pullback op 5m:
+    min_trend_spread_atr: float = 1.5    # chop-filter: |EMA9-EMA21| op trend-TF minimaal x * ATR
+    min_trend_slope_atr: float = 0.0     # chop-filter: EMA21 (trend-TF) moet x * ATR hellen over 3 candles
+    # Pullback op entry_interval (15m):
     #   "both" = candle moet door BEIDE EMA's prikken en terug sluiten aan de trendkant
     #   "ema9" = candle hoeft alleen EMA9 te raken en terug te sluiten aan de trendkant
-    long_touch: str = "both"
-    short_touch: str = "both"
-    require_5m_align: bool = True        # 5m EMA9/EMA21 moeten ook in trendrichting liggen
+    long_touch: str = "ema9"
+    short_touch: str = "ema9"
+    require_5m_align: bool = False       # EMA9/EMA21 op de entry-TF moeten ook in trendrichting liggen
     require_fresh_signal: bool = True    # geen signaal als vorige candle ook al signaal gaf
     entry_mode: str = "break"            # market = open volgende candle | break = stop-order voorbij signaalcandle
     break_valid_bars: int = 3            # zo lang blijft een break-order staan
-    sl_lookback: int = 1                 # SL voorbij laagste low / hoogste high van laatste n candles
-    sl_buffer_atr: float = 0.10          # extra ruimte: buffer * ATR(5m)
-    min_sl_pct: float = 0.0025           # minimale stop-afstand (anders eten fees alles op)
+    sl_lookback: int = 5                 # SL voorbij laagste low / hoogste high van laatste n candles
+    sl_buffer_atr: float = 0.10          # extra ruimte: buffer * ATR (entry-TF)
+    min_sl_pct: float = 0.0040           # minimale stop-afstand (anders eten fees alles op)
     min_sl_action: str = "skip"          # skip = signaal overslaan | widen = stop verbreden tot minimum
     max_sl_atr: float = 3.0              # SL verder dan 3x ATR -> signaal overslaan
-    max_bars_in_trade: int = 72          # time-out: 72 x 5m = 6 uur
+    max_bars_in_trade: int = 48          # time-out: 48 x 15m = 12 uur
 
     # --- Paper account ---
     starting_balance: float = 1_000.0
@@ -51,7 +51,7 @@ class Config:
 
     # --- Leren ---
     rr_candidates: list[float] = field(default_factory=lambda: [1.0, 1.5, 2.0, 2.5, 3.0])
-    default_rr: float = 3.0              # RR tijdens de leerfase
+    default_rr: float = 2.0              # RR tijdens de leerfase
     min_samples: int = 150               # zo veel afgeronde signalen nodig voordat het model beslist
     trade_during_learning: bool = True   # False = in de leerfase alleen observeren (schaduw-trades)
     learner_mode: str = "auto"           # auto = filter pas aan na bewezen track record | filter | off

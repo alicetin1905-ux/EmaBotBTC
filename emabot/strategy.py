@@ -1,13 +1,15 @@
 """EMA9/EMA21 pullback-strategie.
 
-1. Trend op 15m:  UP   als EMA9 > EMA21 (en optioneel close > EMA21)
+Standaard: trend op 1h, entry op 15m (instelbaar via trend_interval / entry_interval).
+
+1. Trend (1h):    UP   als EMA9 > EMA21 (en optioneel close > EMA21)
                   DOWN als EMA9 < EMA21 (en optioneel close < EMA21)
    Optioneel chop-filter: EMA's moeten genoeg uit elkaar liggen / EMA21 moet hellen.
-2. Entry op 5m (alleen in de richting van de 15m trend):
+2. Entry (15m), alleen in de richting van de trend:
    LONG  - candle prikt omlaag door de EMA's ("both": door beide, "ema9": alleen EMA9)
            en sluit weer boven beide EMA's (afwijzing = pullback voorbij).
    SHORT - candle prikt omhoog door de EMA's en sluit weer onder beide EMA's.
-   Optioneel: 5m EMA9/EMA21 moeten ook in trendrichting liggen.
+   Optioneel: EMA9/EMA21 op de entry-timeframe moeten ook in trendrichting liggen.
 3. Entry: "market" = open van de volgende candle,
           "break"  = stop-order boven de high (long) / onder de low (short) van de signaalcandle.
 4. SL: laagste low / hoogste high van de laatste `sl_lookback` candles -/+ buffer * ATR,

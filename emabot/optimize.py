@@ -24,12 +24,12 @@ from . import strategy
 
 GRID = {
     "trend_require_close": [True, False],
-    "min_trend_spread_atr": [0.0, 0.25, 0.5, 1.0],
+    "min_trend_spread_atr": [0.0, 0.5, 1.0, 1.5, 2.0],
     "min_trend_slope_atr": [0.0, 0.3],
     "require_5m_align": [False, True],
     "touch": [("both", "ema9"), ("both", "both"), ("ema9", "ema9")],
     "entry_mode": ["market", "break"],
-    "min_sl_pct": [0.0015, 0.0025, 0.0035],
+    "min_sl_pct": [0.0025, 0.004, 0.006],
     "min_sl_action": ["skip", "widen"],
     "sl_lookback": [1, 5],
 }
